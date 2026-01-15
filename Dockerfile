@@ -1,4 +1,4 @@
-FROM amazonlinux:2 AS layer-image
+FROM --platform=linux/amd64 amazonlinux:2 AS layer-image
 
 WORKDIR /home/build
 
@@ -19,8 +19,9 @@ RUN rpm2cpio clamav-0*.rpm | cpio -vimd
 RUN yumdownloader -x \*i686 --archlist=x86_64 clamav-lib
 RUN rpm2cpio clamav-lib*.rpm | cpio -vimd
 
-RUN yumdownloader -x \*i686 --archlist=x86_64 clamav-update
-RUN rpm2cpio clamav-update*.rpm | cpio -vimd
+# clamav-update contains freshclam which we no longer run here to avoid CDN blocks
+# RUN yumdownloader -x \*i686 --archlist=x86_64 clamav-update
+# RUN rpm2cpio clamav-update*.rpm | cpio -vimd
 
 RUN yumdownloader -x \*i686 --archlist=x86_64 json-c
 RUN rpm2cpio json-c*.rpm | cpio -vimd
@@ -66,11 +67,23 @@ RUN groupadd clamav
 RUN useradd -g clamav -s /bin/false -c "Clam Antivirus" clamav
 RUN useradd -g clamav -s /bin/false -c "Clam Antivirus" clamupdate
 
-RUN LD_LIBRARY_PATH=./lib ./bin/freshclam --config-file=bin/freshclam.conf
+# Do not run freshclam at build time; a dedicated stage with the official image will fetch DBs
 
-FROM public.ecr.aws/lambda/nodejs:14
+# --- Fetch latest DBs using official image ---
+FROM --platform=linux/amd64 clamav/clamav:stable AS db
+COPY freshclam.conf /etc/clamav/freshclam.conf
+RUN mkdir -p /var/lib/clamav && \
+    chmod -R 777 /var/lib/clamav && \
+    freshclam --config-file=/etc/clamav/freshclam.conf
 
-COPY --from=layer-image /home/build ./
+FROM public.ecr.aws/lambda/nodejs:22
+
+# Place engine under /opt and set library path
+RUN mkdir -p /opt/bin /opt/lib /opt/share/clamav
+COPY --from=layer-image /home/build/bin/ /opt/bin/
+COPY --from=layer-image /home/build/lib/ /opt/lib/
+COPY --from=db /var/lib/clamav/ /opt/share/clamav/
+ENV LD_LIBRARY_PATH=/opt/lib
 
 COPY handler.js ./
 

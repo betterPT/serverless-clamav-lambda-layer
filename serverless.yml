@@ -1,27 +1,68 @@
-service: clambda-av
+org: betterpt
+app: bhc-av-scanner
+service: bhc-s3-av-scanner
 
 custom:
   source_bucket: 'clambda-av-files'
 
 provider:
   name: aws
-  runtime: nodejs14.x
+  runtime: nodejs22.x
   region: us-east-1
+  stage: ${opt:stage}
   ecr:
     images:
       clambda-av:
         path: ./
-  iamRoleStatements:
-    - Effect: 'Allow'
-      Action:
-        - 's3:PutObject'
-        - 's3:PutObjectTagging'
-        - 's3:GetObject'
-      Resource: "arn:aws:s3:::*/*"
-    - Effect: 'Allow'
-      Action:
-        - 's3:ListBucket'
-      Resource: "arn:aws:s3:::*"
+
+  tags:
+    service: bhc-s3-av-scanner-${opt:stage}
+    env: ${opt:stage}
+  deploymentBucket:
+    name: better-healthcare-serverless-${opt:stage}-k8s
+  environment:
+    NODE_ENV: ${opt:stage}
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - s3:GetObject
+            - s3:PutObject
+            - s3:CopyObject
+            - s3:DeleteObject
+            - s3:PutObjectTagging
+            - s3:GetObjectTagging
+            - s3:ListBucket
+          Resource:
+            - arn:aws:s3:::booking-agent-file-upload-${opt:stage}
+            - arn:aws:s3:::booking-agent-file-upload-${opt:stage}/*
+        - Effect: Allow
+          Action:
+            - sqs:ReceiveMessage
+            - sqs:DeleteMessage
+            - sqs:GetQueueAttributes
+          Resource: !GetAtt UnscannedQueue.Arn
+        - Effect: Allow
+          Action:
+            - kms:Decrypt
+            - kms:Encrypt
+            - kms:GenerateDataKey
+          Resource:
+            - !GetAtt DocsBucketKey.Arn
+        - Effect: Allow
+          Action:
+            - lambda:PublishLayerVersion
+            - lambda:GetLayerVersion
+          Resource: '*'
+        - Effect: Allow
+          Action:
+            - s3:PutObject
+            - s3:GetObject
+            - s3:ListBucket
+          Resource:
+            - arn:aws:s3:::bhc-clamav-layers-${opt:stage}
+            - arn:aws:s3:::bhc-clamav-layers-${opt:stage}/*
 
 functions:
   virusScan:
@@ -29,12 +70,125 @@ functions:
       name: clambda-av
     memorySize: 2048
     events:
-      - s3: 
-          bucket: clambda-av-files
-          event: s3:ObjectCreated:*
+      - sqs:
+          arn: !GetAtt UnscannedQueue.Arn
+          batchSize: 5
+          maximumBatchingWindow: 5
     timeout: 120
+    environment:
+      KMS_KEY_ID: !GetAtt DocsBucketKey.Arn
 
 package:
   exclude:
     - node_modules/**
     - coverage/**
+
+resources:
+  Resources:
+    ClamAVLayerBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: bhc-clamav-layers-${opt:stage}
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+
+    DocsBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: booking-agent-file-upload-${opt:stage}
+        BucketEncryption:
+          ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: aws:kms
+                KMSMasterKeyID: !GetAtt DocsBucketKey.Arn
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+        NotificationConfiguration:
+          QueueConfigurations:
+            - Event: s3:ObjectCreated:*
+              Queue: !GetAtt UnscannedQueue.Arn
+              Filter:
+                S3Key:
+                  Rules:
+                    - Name: prefix
+                      Value: unscanned/
+        LifecycleConfiguration:
+          Rules:
+            - Id: ExpireDirty
+              Prefix: dirty/
+              Status: Enabled
+              ExpirationInDays: 30
+
+    DocsBucketKey:
+      Type: AWS::KMS::Key
+      Properties:
+        EnableKeyRotation: true
+        KeyPolicy:
+          Version: '2012-10-17'
+          Statement:
+            - Sid: AllowAccountRoot
+              Effect: Allow
+              Principal:
+                AWS: !Sub arn:aws:iam::${aws:accountId}:root
+              Action: 'kms:*'
+              Resource: '*'
+
+    DocsBucketKeyAlias:
+      Type: AWS::KMS::Alias
+      Properties:
+        AliasName: !Sub alias/booking-agent-docs-${opt:stage}
+        TargetKeyId: !Ref DocsBucketKey
+
+    UnscannedQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt UnscannedDLQ.Arn
+          maxReceiveCount: 3
+
+    UnscannedDLQ:
+      Properties:
+        MessageRetentionPeriod: 1209600
+      Type: AWS::SQS::Queue
+
+    S3ToSQSQueuePolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues: [!Ref UnscannedQueue]
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal: { Service: s3.amazonaws.com }
+              Action: sqs:SendMessage
+              Resource: !GetAtt UnscannedQueue.Arn
+
+    # Deny reads unless path is clean/ AND tagged clean
+    DenyIfNotClean:
+      Type: AWS::S3::BucketPolicy
+      Properties:
+        Bucket: !Ref DocsBucket
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Sid: DenyGetOnUnscannedDirty
+              Effect: Deny
+              Principal: '*'
+              Action: ['s3:GetObject']
+              Resource:
+                - arn:aws:s3:::booking-agent-file-upload-${opt:stage}/unscanned/*
+                - arn:aws:s3:::booking-agent-file-upload-${opt:stage}/dirty/*
+            - Sid: DenyIfNotTaggedClean
+              Effect: Deny
+              Principal: '*'
+              Action: ['s3:GetObject']
+              Resource: arn:aws:s3:::booking-agent-file-upload-${opt:stage}/clean/*
+              Condition:
+                StringNotEquals:
+                  s3:ExistingObjectTag/av-status: 'clean'
